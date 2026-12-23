@@ -5,6 +5,7 @@
 
 # Local tray preference
 /visible-mode.txt
+/wake-sensitivity.txt
 
 # Local builds and diagnostics
 /Check.exe

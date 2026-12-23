@@ -64,6 +64,8 @@ class HeySkydive:ApplicationContext {
     readonly ToolStripMenuItem status=new ToolStripMenuItem("启动中…");
     readonly ToolStripMenuItem captureInfo=new ToolStripMenuItem("Skydive · 正在检查");
     readonly ToolStripMenuItem inputInfo=new ToolStripMenuItem("默认输入 · 正在检查");
+    readonly ToolStripMenuItem listenerInfo=new ToolStripMenuItem("唤醒器输入 · 正在检查");
+    readonly CaptureHealth health=new CaptureHealth();
     readonly ToolStripMenuItem lastWake=new ToolStripMenuItem("最近唤醒 · 暂无");
     readonly ToolStripMenuItem toggle=new ToolStripMenuItem("暂停监听");
     readonly ToolStripMenuItem wake=new ToolStripMenuItem("立即唤醒");
@@ -114,9 +116,26 @@ class HeySkydive:ApplicationContext {
             if(alert)tray.ShowBalloonTip(2600,App,text,icon==error?ToolTipIcon.Warning:ToolTipIcon.Info);
         });}catch(InvalidOperationException){}
     }
-    void Choose(int i){
+    static readonly string sensitivityFile=Path.Combine(Root,"wake-sensitivity.txt");
+    static readonly string[] sensitivityKeys={"low","standard","high"};
+    static readonly string[] sensitivityNames={"低","标准","高"};
+    static int SavedSensitivity(){
+        try{
+            string saved=File.ReadAllText(sensitivityFile,System.Text.Encoding.UTF8).Trim();
+            if(saved=="remote")return 2;
+            int index=Array.IndexOf(sensitivityKeys,saved);
+            return index<0?1:index;
+        }catch(IOException){return 1;}catch(UnauthorizedAccessException){return 1;}
+    }
+    void Choose(int i,bool save){
         level=i;
-        for(int n=0;n<3;n++)((ToolStripMenuItem)sensitivity.DropDownItems[n]).Checked=n==i;
+        for(int n=0;n<sensitivityKeys.Length;n++)((ToolStripMenuItem)sensitivity.DropDownItems[n]).Checked=n==i;
+        if(save){
+            try{File.WriteAllText(sensitivityFile,sensitivityKeys[i],new System.Text.UTF8Encoding(false));}
+            catch(IOException){Record("灵敏度本次生效，保存失败");}
+            catch(UnauthorizedAccessException){Record("灵敏度本次生效，目录不可写");}
+        }
+        Record("本地识别灵敏度 · "+sensitivityKeys[i]);
         signal.Set();
     }
     void Toggle(){
@@ -132,6 +151,7 @@ class HeySkydive:ApplicationContext {
         status.Enabled=false;menu.Items.Add(status);
         captureInfo.Enabled=false;inputInfo.Enabled=false;
         menu.Items.Add(captureInfo);menu.Items.Add(inputInfo);
+        listenerInfo.Enabled=false;menu.Items.Add(listenerInfo);
         menu.Opening+=delegate{UpdateInput(true);};
         var ticker=new System.Windows.Forms.Timer{Interval=1600};
         ticker.Tick+=delegate{if(!locked&&!suspended&&!paused)UpdateInput(menu.Visible);};
@@ -145,11 +165,12 @@ class HeySkydive:ApplicationContext {
         });
         menu.Items.Add(visibleMode);
         toggle.Click+=delegate{Toggle();};menu.Items.Add(toggle);
-        foreach(string s in new[]{"低 · 减少误唤醒","标准","高 · 更易唤醒"}){
+        menu.Items.Add("重新连接唤醒器麦克风",null,delegate{ReopenInput("手动重新连接");});
+        foreach(string s in sensitivityNames){
             int index=sensitivity.DropDownItems.Count;
-            sensitivity.DropDownItems.Add(s,null,delegate{Choose(index);});
+            sensitivity.DropDownItems.Add(s,null,delegate{Choose(index,true);});
         }
-        menu.Items.Add(sensitivity);Choose(1);
+        menu.Items.Add(sensitivity);Choose(SavedSensitivity(),false);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出唤醒器",null,delegate{ExitThread();});
         tray.ContextMenuStrip=menu;tray.Text=App;tray.Icon=off;tray.Visible=true;
@@ -160,10 +181,12 @@ class HeySkydive:ApplicationContext {
     void OnSwitch(object sender,SessionSwitchEventArgs e){
         if(e.Reason==SessionSwitchReason.SessionLock||e.Reason==SessionSwitchReason.SessionUnlock)
             locked=e.Reason==SessionSwitchReason.SessionLock;
+        if(e.Reason==SessionSwitchReason.SessionUnlock)ReopenInput("解锁后重新连接");
         signal.Set();
     }
     void OnPower(object sender,PowerModeChangedEventArgs e){
         if(e.Mode==PowerModes.Suspend||e.Mode==PowerModes.Resume)suspended=e.Mode==PowerModes.Suspend;
+        if(e.Mode==PowerModes.Resume)ReopenInput("电脑恢复后重新连接");
         signal.Set();
     }
     protected override void ExitThreadCore(){
@@ -194,7 +217,10 @@ class HeySkydive:ApplicationContext {
     static bool Valid(string s){
         return s=="hey1"||s=="hey2"||s=="hei1"||s=="hei2";
     }
-    static Detector Create(int l){return new Detector(1.5f,new[]{0.34f,0.20f,0.115f}[l]);}
+    static Detector Create(int l){
+        if(l==2)return new Detector(2.0f,0.06f,12);
+        return new Detector(1.5f,l==0?0.34f:0.20f);
+    }
     static float[] ConvertSamples(byte[] data,int length){
         float[] audio=new float[length/2];
         for(int i=0;i<audio.Length;i++)audio[i]=BitConverter.ToInt16(data,i*2)/32768f;
@@ -210,11 +236,17 @@ class HeySkydive:ApplicationContext {
     bool hadCapture;
     readonly Queue<string> history=new Queue<string>();
     static readonly string[] labels={"未知","麦克风已开","静音","正在连接","语音待机","浮窗收起","未显示麦克风","浮球 Listening","长条音量条波动"};
-    volatile int deviceGeneration;
+    int deviceGeneration;
+    void ReopenInput(string reason){
+        Interlocked.Increment(ref deviceGeneration);
+        Record("本地监听 · "+reason);
+        signal.Set();
+    }
     string lastDevice,lastVolume,lastCapture;
     // Read Windows audio controls only. Never set volume or mute, and never read PCM here.
     void UpdateInput(bool details){
         if(exiting)return;
+        if(details)listenerInfo.Text=health.Describe();
         try{
             using(var e=new MMDeviceEnumerator()){
                 using(var d=e.GetDefaultAudioEndpoint(DataFlow.Capture,Role.Multimedia)){
@@ -222,7 +254,7 @@ class HeySkydive:ApplicationContext {
                     if(id!=lastDevice){
                         if(lastDevice!=null){
                             Record("Windows · 默认输入已更换");
-                            deviceGeneration++;signal.Set();
+                            ReopenInput("默认设备切换");
                         }
                         lastDevice=id;
                     }
@@ -232,6 +264,11 @@ class HeySkydive:ApplicationContext {
                         Record("Windows · 默认输入报告"+flags);lastVolume=flags;
                     }
                     if(details)inputInfo.Text="默认输入 · "+d.FriendlyName.Replace("&","&&")+" · "+flags+" "+Math.Round(v.MasterVolumeLevelScalar*100)+"%";
+                    try{
+                        if(health.Poll(d.AudioMeterInformation.MasterPeakValue))
+                            ReopenInput("默认设备有信号，识别器连续收到近零样本");
+                    }catch(COMException){}
+                    if(details)listenerInfo.Text=health.Describe();
                 }
                 if(!details && !Session.Active){
                     if(lastCapture!="无采集"){lastCapture="无采集";Record("Skydive 音频会话 · 无采集");}
@@ -333,7 +370,7 @@ class HeySkydive:ApplicationContext {
         try{
             for(;;){
                 string end=EndHandoff(t.Mode,t.Timer.ElapsedMilliseconds,
-                    Enabled && generation==deviceGeneration,t.Finished,Session.Active);
+                    Enabled && generation==Volatile.Read(ref deviceGeneration),t.Finished,Session.Active);
                 if(end!=null){reason=end;break;}
                 Thread.Sleep(35);
             }
@@ -345,7 +382,7 @@ class HeySkydive:ApplicationContext {
     }
     bool Listen(Detector detector,int configured){
         int lastFrame=0;frames=0;failed=0;
-        int generation=deviceGeneration;
+        int generation=Volatile.Read(ref deviceGeneration);
         bool live=false,wasMuted=false;
         var sync=new object();
         detector.Reset();
@@ -361,30 +398,39 @@ class HeySkydive:ApplicationContext {
                 lock(sync){
                     if(!running||paused||exiting||locked||suspended||Volatile.Read(ref request)!=null)return;
                     try{
-                        string word=detector.Feed(ConvertSamples(e.Buffer,e.BytesRecorded));
+                        if(e.BytesRecorded<2)return;
+                        var samples=ConvertSamples(e.Buffer,e.BytesRecorded);
+                        float peak=0;
+                        foreach(float sample in samples)peak=Math.Max(peak,Math.Abs(sample));
+                        string word=detector.Feed(samples,peak);
+                        health.OnDecodedFrame(peak);
                         Interlocked.Increment(ref frames);
                         if(Valid(word))RequestWake(false);
                     }catch{Interlocked.Exchange(ref failed,1);signal.Set();}
                 }
             };
             try{
+                health.Begin();
                 mic.StartRecording();
-                int missed=0;
-                while(Enabled && generation==deviceGeneration && configured==level && !ListeningElsewhere()){
+                while(Enabled && generation==Volatile.Read(ref deviceGeneration) && configured==level && !ListeningElsewhere()){
                     var wakeRequest=Volatile.Read(ref request);
                     if(wakeRequest!=null){
                         if(wakeRequest.Mode==Session.Mode.Mouse || wakeRequest.Mode==Session.Mode.Direct)handoff=wakeRequest;
                         return true;
                     }
-                    if(failed!=0||missed>6)throw new InvalidOperationException();
-                    if(frames!=lastFrame){
+                    if(Volatile.Read(ref failed)!=0 || health.Stalled){
+                        Record("本地监听 · "+(health.Stalled?"音频帧中断":"采集或解码异常")+"，重新连接");
+                        throw new InvalidOperationException();
+                    }
+                    if(Volatile.Read(ref frames)!=lastFrame){
+                        if(!live)Record("本地监听 · 已收到并处理音频帧");
                         bool isMuted=muted.WaitOne(0);if(!live || isMuted!=wasMuted)Set(isMuted?"已静音，等待「嘿，Skydive」":"等待「嘿，Skydive」",idle);
-                        live=true;wasMuted=isMuted;lastFrame=frames;missed=0;
-                    }else missed++;
+                        live=true;wasMuted=isMuted;lastFrame=Volatile.Read(ref frames);
+                    }
                     signal.WaitOne(550);
                 }
                 Interlocked.Exchange(ref request,null);return false;
-            }finally{lock(sync){running=false;}}
+            }finally{lock(sync){running=false;}health.End();}
         }finally{
             if(handoff==null || !ThreadPool.QueueUserWorkItem(delegate(object unused){Handoff(mic,handoff,generation);}))
                 ReleaseMic(mic);
