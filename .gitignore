@@ -3,6 +3,9 @@
 /last-wake.txt
 /voice-events.txt
 
+# Local tray preference
+/visible-mode.txt
+
 # Local builds and diagnostics
 /Check.exe
 *.pdb

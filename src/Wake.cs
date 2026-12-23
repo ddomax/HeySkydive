@@ -173,22 +173,26 @@ class Wake {
     }
     // Never issue another taskbar command until the idle input has actually disappeared.
     static bool WaitHidden(int id,IntPtr host){
-        var timer=Stopwatch.StartNew();long first=-1;
+        var timer=Stopwatch.StartNew();
         while(timer.ElapsedMilliseconds<1700){
             bool visible;
             if(Session.Active || !Session.Unlocked)return false;
             if(TaskHost(id,out visible)==host&&!visible){
-                if(first==-1)first=timer.ElapsedMilliseconds;
-                if(timer.ElapsedMilliseconds-first>=65){
-                    var s=TryRead(id);
-                    if(s!=null && !s.running && !s.live && !s.muted && !s.connecting && !s.collapsed && s.count==0)return true;
+                // Overlap accessibility verification with the existing stability window.
+                long since=timer.ElapsedMilliseconds;
+                var s=TryRead(id);
+                if(s!=null && !s.running && !s.live && !s.muted && !s.connecting && !s.collapsed && s.count==0){
+                    int remaining=65-(int)(timer.ElapsedMilliseconds-since);
+                    if(remaining>0)Thread.Sleep(remaining);
+                    if(TaskHost(id,out visible)==host && !visible && !Session.Active)return true;
                 }
-            }else first=-1;
+            }
             Thread.Sleep(25);
         }
         return false;
     }
-    static int Run(){
+    static int Run(bool directVisible){
+        int visibleResult=0;
         var clock=Stopwatch.StartNew();
         bool sawConnecting=false,viaTaskbar=false,shown=false,expanded=false,engaged=false,resume=false;
         int selected=0,attempts=0,success=0;
@@ -209,7 +213,7 @@ class Wake {
                     if(capture && s.Audio && !s.muted && !s.connecting){
                         if(success==0)firstConfirmation=(int)clock.ElapsedMilliseconds;
                         if(++success>=2){
-                            int code=resume?11:viaTaskbar?(s.pillListening?(sawConnecting?13:14):12):0;
+                            int code=visibleResult!=0?visibleResult:resume?11:viaTaskbar?(s.pillListening?(sawConnecting?13:14):12):0;
                             // Child-to-tray timing in 10 ms units. The low byte is the result.
                             int connect=(int)Math.Min(4095,(firstConfirmation-firstAction+5)/10);
                             int finish=(int)Math.Min(255,(clock.ElapsedMilliseconds-firstConfirmation+5)/10);
@@ -223,20 +227,27 @@ class Wake {
                     if(engaged && s.muted && now-lastAction>1500)return 8;
                     Thread.Sleep(success>0?45:now-firstAction<2400?80:180);continue;
                 }else{
+                    visibleResult=0;
                     if(now>9500)return s.running||s.collapsed?2:3;
                     if(s.live||s.connecting)return 2;
                     if(!expanded && !shown && id!=0 && !capture && !s.running && !s.collapsed && !s.muted && !s.other){
-                        bool visible;IntPtr host=TaskHost(id,out visible);
-                        if(host!=IntPtr.Zero && (visible ? (s.Ready && Blank(s)) : s.count==0)){
-                            if(visible){
-                                if(!TaskActivate(id,host,true))return 2;
-                                if(!WaitHidden(id,host))return 2;
+                        if(directVisible && s.Ready){
+                            // Continue to the same verified Mic invocation used by the fallback.
+                            visibleResult=Session.DirectOpened;
+                        }else{
+                            bool visible;IntPtr host=TaskHost(id,out visible);
+                            if(host!=IntPtr.Zero && (visible ? (s.Ready && Blank(s)) : s.count==0)){
+                                if(visible){
+                                    if(!TaskActivate(id,host,true))return 2;
+                                    if(!WaitHidden(id,host))return 2;
+                                    visibleResult=Session.Reopened;
+                                }
+                                selected=id;
+                                firstAction=lastAction=clock.ElapsedMilliseconds;
+                                if(!TaskActivate(id,host,false))return 2;
+                                attempts=1;viaTaskbar=true;
+                                Thread.Sleep(55);continue;
                             }
-                            selected=id;
-                            firstAction=lastAction=clock.ElapsedMilliseconds;
-                            if(!TaskActivate(id,host,false))return 2;
-                            attempts=1;viaTaskbar=true;
-                            Thread.Sleep(55);continue;
                         }
                     }
                     if(!shown && !capture && !s.running && !s.collapsed && s.count==0){
@@ -279,8 +290,9 @@ class Wake {
         using(var gate=new Mutex(false,@"Local\HeySkydive.Wake.v1")){
             try{
                 try{if(!gate.WaitOne(0))return 2;}catch(AbandonedMutexException){}
-                if(args.Length!=0)return 5;
-                return Run();
+                bool direct=args.Length==1 && args[0]==Session.DirectArgument;
+                if(args.Length!=0 && !direct)return 5;
+                return Run(direct);
             }catch(Exception){return 5;}
         }
     }
