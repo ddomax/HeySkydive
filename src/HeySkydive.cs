@@ -12,7 +12,7 @@ using NAudio.Wave;
 using NAudio.CoreAudioApi;
 using Microsoft.Win32;
 
-// Only count an observed Listening pill after capture begins. No UI actions here.
+// Report observed animated bars or a Listening pill after capture starts.
 sealed class ListeningTime {
     public readonly int Route;
     public readonly string Title,Detail,Started;
@@ -21,31 +21,36 @@ sealed class ListeningTime {
     public string Text {get;private set;}
     public bool Done {get;private set;}
     public bool Slow {get;private set;}
+    public bool LevelSeen;
     long firstSeen=-1;
+    int seenState;
 
     public ListeningTime(int route, string title, string detail, Stopwatch timer, long openMs, bool confirmed){
         Route=route;Title=title;Detail=detail;Timer=timer;OpenMs=openMs;
         Started=DateTime.Now.ToString("HH:mm:ss");
-        Text="等待 Listening";
-        if(confirmed)Complete(openMs);
+        Text="等待音量条或 Listening";
+        if(confirmed)Complete(openMs,7);
     }
-    void Complete(long elapsed){
-        Text="Listening "+(elapsed/1000.0).ToString("0.00")+" 秒";
+    void Complete(long elapsed,int state){
+        Text=(state==8?"音量条波动 ":"浮球 Listening ")+(elapsed/1000.0).ToString("0.00")+" 秒";
         Done=true;
     }
     public bool Update(int state,bool active,long elapsed){
         if(Done)return false;
         if(!active||((state==2||state==4) && elapsed-OpenMs>800)){
-            Done=true;Text="未观察到 Listening";return true;
+            Done=true;Text="未观察到音量条或 Listening";return true;
+        }
+        if(state==8){
+            Complete(elapsed,8);return true;
         }
         if(state==7){
-            if(firstSeen<0)firstSeen=elapsed;
+            if(firstSeen<0||seenState!=state){firstSeen=elapsed;seenState=state;}
             else if(elapsed-firstSeen>=100){
-                Complete(firstSeen);return true;
+                Complete(firstSeen,7);return true;
             }
         }else firstSeen=-1;
         if(!Slow && elapsed>=4000 && firstSeen<0){
-            Slow=true;Text="仍未显示 Listening";return true;
+            Slow=true;Text="仍未确认音量条或 Listening";return true;
         }
         return false;
     }
@@ -71,14 +76,16 @@ class HeySkydive:ApplicationContext {
     volatile int level=1;
     readonly VisibleModeMenu visibleMode;
     sealed class Trigger {
-        public readonly bool Manual,Direct;
+        public readonly bool Manual;
+        public readonly Session.Mode Mode;
+        public volatile bool Finished;
         public readonly Stopwatch Timer=Stopwatch.StartNew();
-        public Trigger(bool manual,bool direct){Manual=manual;Direct=direct;}
+        public Trigger(bool manual,Session.Mode mode){Manual=manual;Mode=mode;}
     }
     Trigger request;
     int frames,failed;
     void RequestWake(bool manual){
-        if(Interlocked.CompareExchange(ref request,new Trigger(manual,visibleMode.UseDirect),null)==null)
+        if(Interlocked.CompareExchange(ref request,new Trigger(manual,visibleMode.SelectedMode),null)==null)
             signal.Set();
     }
     string current="";
@@ -166,11 +173,22 @@ class HeySkydive:ApplicationContext {
         try{File.WriteAllText(stateFile,"已退出",new System.Text.UTF8Encoding(false));}catch{}
         base.ExitThreadCore();
     }
-    static int Launch(bool direct){
+    int Launch(Trigger t){
+        string arg=t.Mode==Session.Mode.Mouse?Session.MouseArgument:t.Mode==Session.Mode.Direct?Session.DirectArgument:"";
         try{
-            var cfg=new ProcessStartInfo(Path.Combine(Root,"Wake.exe"),direct?Session.DirectArgument:""){
+            var cfg=new ProcessStartInfo(Path.Combine(Root,"Wake.exe"),arg){
                 WorkingDirectory=Root,UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden};
-            using(var p=Process.Start(cfg)){return p.WaitForExit(28500)?p.ExitCode:4;}
+            using(var p=Process.Start(cfg)){
+                bool warned=false;
+                while(!p.WaitForExit(150)){
+                    if(!warned && t.Timer.ElapsedMilliseconds>=3500 && !Session.Active){
+                        warned=true;Record("尚未检测到采集 · "+t.Timer.ElapsedMilliseconds+" ms");
+                        Set("Skydive 正在启动语音…",wait);
+                    }
+                    if(t.Timer.ElapsedMilliseconds>28500)return 4;
+                }
+                return p.ExitCode;
+            }
         }catch(System.ComponentModel.Win32Exception){return 6;}
     }
     static bool Valid(string s){
@@ -191,7 +209,7 @@ class HeySkydive:ApplicationContext {
     int lastState;
     bool hadCapture;
     readonly Queue<string> history=new Queue<string>();
-    static readonly string[] labels={"未知","麦克风已开","静音","正在连接","语音待机","浮窗收起","未显示麦克风","浮球 Listening"};
+    static readonly string[] labels={"未知","麦克风已开","静音","正在连接","语音待机","浮窗收起","未显示麦克风","浮球 Listening","长条音量条波动"};
     volatile int deviceGeneration;
     string lastDevice,lastVolume,lastCapture;
     // Read Windows audio controls only. Never set volume or mute, and never read PCM here.
@@ -233,6 +251,18 @@ class HeySkydive:ApplicationContext {
                                     if(a.GetProcessID!=target || (int)a.State!=1)continue;
                                     label="正在采集 · "+d.FriendlyName.Replace("&","&&");
                                     state=d.ID==lastDevice?"使用默认输入":"使用其他输入";
+                                    // Sample only the OS-provided Skydive session meter.
+                                    // Store a single threshold crossing, never samples or levels.
+                                    var timing=pending;
+                                    if(timing!=null && timing.Route==Session.DirectOpened &&
+                                        !timing.LevelSeen && timing.Timer.ElapsedMilliseconds<60000){
+                                        try{
+                                            if(a.AudioMeterInformation.MasterPeakValue>0.02f && pending==timing){
+                                                timing.LevelSeen=true;
+                                                Record("等待音量条或 Listening 时检测到 Skydive 输入电平变化 · "+timing.Timer.ElapsedMilliseconds+" ms");
+                                            }
+                                        }catch(Exception){}
+                                    }
                                     break;
                                 }
                             }
@@ -254,7 +284,7 @@ class HeySkydive:ApplicationContext {
         catch(IOException){}catch(UnauthorizedAccessException){}
         }
     }
-    ListeningTime pending;
+    volatile ListeningTime pending;
     void Observe(){
         int n=view.ReadInt32(0);
         if(n!=lastState && n>0 && n<labels.Length){
@@ -285,13 +315,43 @@ class HeySkydive:ApplicationContext {
         }
         Observe();TrackListening(true);return !muted.WaitOne(0);
     }
+    static void ReleaseMic(WaveInEvent mic){
+        try{mic.StopRecording();}catch(Exception){}
+        try{mic.Dispose();}catch(Exception){}
+    }
+    // No PCM is processed after a trigger. For direct activation, keep the
+    // device open until Windows reports capture, bounded by the helper timeout.
+    internal static string EndHandoff(Session.Mode mode,long elapsed,bool enabled,bool finished,bool capture){
+        if(!enabled)return "已暂停或输入设备变更";
+        if(capture)return "检测到应用采集";
+        if(finished)return "唤醒请求已结束";
+        if(elapsed>=(mode==Session.Mode.Direct?13500:3000))return "达到交接时限";
+        return null;
+    }
+    void Handoff(WaveInEvent mic,Trigger t,int generation){
+        string reason="状态查询失败";
+        try{
+            for(;;){
+                string end=EndHandoff(t.Mode,t.Timer.ElapsedMilliseconds,
+                    Enabled && generation==deviceGeneration,t.Finished,Session.Active);
+                if(end!=null){reason=end;break;}
+                Thread.Sleep(35);
+            }
+        }catch(Exception){reason="状态查询失败";}
+        finally{
+            ReleaseMic(mic);
+            if(!exiting)Record("本地输入释放 · "+reason+" · "+t.Timer.ElapsedMilliseconds+" ms");
+        }
+    }
     bool Listen(Detector detector,int configured){
         int lastFrame=0;frames=0;failed=0;
         int generation=deviceGeneration;
         bool live=false,wasMuted=false;
         var sync=new object();
         detector.Reset();
-        using(var mic=new WaveInEvent()){
+        var mic=new WaveInEvent();
+        Trigger handoff=null;
+        try{
             mic.DeviceNumber=-1;
             mic.WaveFormat=new WaveFormat(16000,16,1);
             mic.BufferMilliseconds=80;mic.NumberOfBuffers=5;
@@ -311,7 +371,11 @@ class HeySkydive:ApplicationContext {
                 mic.StartRecording();
                 int missed=0;
                 while(Enabled && generation==deviceGeneration && configured==level && !ListeningElsewhere()){
-                    if(Volatile.Read(ref request)!=null)return true;
+                    var wakeRequest=Volatile.Read(ref request);
+                    if(wakeRequest!=null){
+                        if(wakeRequest.Mode==Session.Mode.Mouse || wakeRequest.Mode==Session.Mode.Direct)handoff=wakeRequest;
+                        return true;
+                    }
                     if(failed!=0||missed>6)throw new InvalidOperationException();
                     if(frames!=lastFrame){
                         bool isMuted=muted.WaitOne(0);if(!live || isMuted!=wasMuted)Set(isMuted?"已静音，等待「嘿，Skydive」":"等待「嘿，Skydive」",idle);
@@ -320,7 +384,10 @@ class HeySkydive:ApplicationContext {
                     signal.WaitOne(550);
                 }
                 Interlocked.Exchange(ref request,null);return false;
-            }finally{lock(sync){running=false;}mic.StopRecording();}
+            }finally{lock(sync){running=false;}}
+        }finally{
+            if(handoff==null || !ThreadPool.QueueUserWorkItem(delegate(object unused){Handoff(mic,handoff,generation);}))
+                ReleaseMic(mic);
         }
     }
     void TrackListening(bool active){
@@ -332,16 +399,16 @@ class HeySkydive:ApplicationContext {
             if(!item.Done && item.Slow && !exiting){
                 ui.BeginInvoke((Action)delegate{
                     if(!exiting && !item.Done)tray.ShowBalloonTip(3500,App,
-                        "麦克风已开，浮球尚未显示 Listening。"+(item.Route==Session.DirectOpened?"建议下次选“先收起再打开”。":"请查看 Skydive 状态。"),ToolTipIcon.Info);
+                        "麦克风已开，尚未确认长条音量条波动或浮球 Listening。"+(item.Route==Session.DirectOpened?"保留当前连接。":"请查看 Skydive 状态。"),ToolTipIcon.Info);
                 });
             }
         }
         if(item.Done)pending=null;
     }
     void Publish(ListeningTime item){
-        string line=item.Started+"  "+item.Title+" · "+item.Text;
-        string detail="开麦 "+(item.OpenMs/1000.0).ToString("0.00")+" 秒"+item.Detail;
-        string timing=item.Text;
+        string timing="开麦 "+(item.OpenMs/1000.0).ToString("0.00")+" 秒 · "+item.Text;
+        string line=item.Started+"  "+item.Title+" · "+timing;
+        string detail=item.Detail.Trim();
         Record(item.Title+" · "+timing);
         try{File.WriteAllText(Path.Combine(Root,"last-wake.txt"),line+"\r\n"+detail,new System.Text.UTF8Encoding(false));}
         catch(IOException){}catch(UnauthorizedAccessException){}
@@ -356,6 +423,8 @@ class HeySkydive:ApplicationContext {
         string summary;
         switch(result){
             case 0: summary="麦克风入口"; break;
+            case Session.MouseOpened: summary="模拟手点麦克风";break;
+            case Session.MouseBusy: summary="鼠标忙或按钮不明确，已跳过";break;
             case Session.DirectOpened: summary="直接开麦";break;
             case Session.Reopened: summary="先收起再打开";break;
             case 12: summary="任务栏入口";break;
@@ -375,7 +444,7 @@ class HeySkydive:ApplicationContext {
             var item=new ListeningTime(result,summary,detail,timer,openMs,pill);
             if(!item.Done)pending=item;
             Publish(item);
-            Set(pill?"Skydive · Listening":"已开麦，等待 Listening",wait);
+            Set(pill?"Skydive · Listening":"已开麦，等待音量条或 Listening",wait);
             return;
         }
         string line=DateTime.Now.ToString("HH:mm:ss")+"  "+summary+"  "+(elapsed/1000.0).ToString("0.00")+" 秒";
@@ -392,8 +461,8 @@ class HeySkydive:ApplicationContext {
                     if(!Enabled||ListeningElsewhere()){
                         Interlocked.Exchange(ref request,null);
                         if(!Enabled){stopWatch.Set();Set(paused?"已暂停":"系统暂停中",off);}
-                        else if(pending!=null)Set(pending.Slow?"已开麦，仍未显示 Listening":"已开麦，等待 Listening",wait);
-                        else Set(lastState==7?"Skydive · Listening":lastState==3?"Skydive · Connecting":lastState==5?"浮窗收起，应用仍在用麦":lastState==1?"Skydive 麦克风已开":"语音使用中，已暂停检测",wait);
+                        else if(pending!=null)Set(pending.Slow?"已开麦，仍未确认音量条或 Listening":"已开麦，等待音量条或 Listening",wait);
+                        else Set(lastState==8?"Skydive · 音量条波动":lastState==7?"Skydive · Listening":lastState==3?"Skydive · Connecting":lastState==5?"浮窗收起，应用仍在用麦":lastState==1?"Skydive 麦克风已开":"语音使用中，已暂停检测",wait);
                         signal.WaitOne(155);continue;
                     }
                     if(configured!=level||detector==null){
@@ -402,12 +471,14 @@ class HeySkydive:ApplicationContext {
                     }
                     if(Volatile.Read(ref request)==null&&!Listen(detector,configured))continue;
                     var from=Interlocked.Exchange(ref request,null);
-                    if(from==null||!Enabled||ListeningElsewhere())continue;
-                    Record(from.Manual?"托盘手动唤醒":"唤醒词命中");
+                    if(from==null)continue;
+                    if(!Enabled||ListeningElsewhere()){from.Finished=true;continue;}
+                    Record((from.Manual?"托盘手动唤醒":"唤醒词命中")+" · "+from.Mode);
                     Set("正在打开 Skydive 麦克风…",wait);
                     // Ignore a previous session's final observer sample while the new request starts.
                     lastState=0;view.Write(0,0);
-                    int result=Launch(from.Direct);
+                    int result;
+                    try{result=Launch(from);}finally{from.Finished=true;}
                     long elapsed=from.Timer.ElapsedMilliseconds;
                     long openMs=elapsed;
                     bool pill=false;
@@ -421,6 +492,7 @@ class HeySkydive:ApplicationContext {
                         pill=(result&Session.PillConfirmed)!=0;
                         result&=63;
                     }
+                    if(detail.Length>0)Record(detail.Trim());
                     Report(result,elapsed,detail,from.Timer,openMs,pill);
                     signal.WaitOne(Session.Success(result)?180:1700);
                 }catch(Exception ex){
