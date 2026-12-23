@@ -4,6 +4,7 @@ using Microsoft.Win32;
 static class Session {
     public const string DirectArgument="--direct-visible";
     public const int DirectOpened=15, Reopened=16;
+    public const int PillConfirmed=64;
     public static bool Success(int code){return code==0 || (code>=11 && code<=16);}
     const string key=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\OpenAI.Codex_2p2nqsd0c76g0";
     static long Read(string name){return Convert.ToInt64(Registry.GetValue(key,name,0L));}

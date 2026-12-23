@@ -118,7 +118,7 @@ class Wake {
                         else if(s.live || s.connecting || !s.collapsed)last=false;
                         if(last)muted.Set();else muted.Reset();
                     }
-                    if(stop.WaitOne(330))break;
+                    if(stop.WaitOne(250))break;
                 }
             }finally{muted.Reset();}
             return 0;
@@ -198,6 +198,7 @@ class Wake {
         int selected=0,attempts=0,success=0;
         long lastAction=-1,firstAction=-1;
         int firstConfirmation=0;
+        bool firstPill=false;
         if(!Session.Unlocked)return 2;
         {
             while(clock.ElapsedMilliseconds<23500){
@@ -211,9 +212,14 @@ class Wake {
                 if(attempts>0){
                     if(s.connecting)sawConnecting=true;
                     if(capture && s.Audio && !s.muted && !s.connecting){
-                        if(success==0)firstConfirmation=(int)clock.ElapsedMilliseconds;
+                        if(success==0){
+                            firstConfirmation=(int)clock.ElapsedMilliseconds;
+                            firstPill=s.pillListening;
+                        }
                         if(++success>=2){
                             int code=visibleResult!=0?visibleResult:resume?11:viaTaskbar?(s.pillListening?(sawConnecting?13:14):12):0;
+                            // A microphone icon or the initial pre-connection pill is not readiness.
+                            if(firstPill && s.pillListening)code|=Session.PillConfirmed;
                             // Child-to-tray timing in 10 ms units. The low byte is the result.
                             int connect=(int)Math.Min(4095,(firstConfirmation-firstAction+5)/10);
                             int finish=(int)Math.Min(255,(clock.ElapsedMilliseconds-firstConfirmation+5)/10);

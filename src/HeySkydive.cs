@@ -12,6 +12,45 @@ using NAudio.Wave;
 using NAudio.CoreAudioApi;
 using Microsoft.Win32;
 
+// Only count an observed Listening pill after capture begins. No UI actions here.
+sealed class ListeningTime {
+    public readonly int Route;
+    public readonly string Title,Detail,Started;
+    public readonly Stopwatch Timer;
+    public readonly long OpenMs;
+    public string Text {get;private set;}
+    public bool Done {get;private set;}
+    public bool Slow {get;private set;}
+    long firstSeen=-1;
+
+    public ListeningTime(int route, string title, string detail, Stopwatch timer, long openMs, bool confirmed){
+        Route=route;Title=title;Detail=detail;Timer=timer;OpenMs=openMs;
+        Started=DateTime.Now.ToString("HH:mm:ss");
+        Text="等待 Listening";
+        if(confirmed)Complete(openMs);
+    }
+    void Complete(long elapsed){
+        Text="Listening "+(elapsed/1000.0).ToString("0.00")+" 秒";
+        Done=true;
+    }
+    public bool Update(int state,bool active,long elapsed){
+        if(Done)return false;
+        if(!active||((state==2||state==4) && elapsed-OpenMs>800)){
+            Done=true;Text="未观察到 Listening";return true;
+        }
+        if(state==7){
+            if(firstSeen<0)firstSeen=elapsed;
+            else if(elapsed-firstSeen>=100){
+                Complete(firstSeen);return true;
+            }
+        }else firstSeen=-1;
+        if(!Slow && elapsed>=4000 && firstSeen<0){
+            Slow=true;Text="仍未显示 Listening";return true;
+        }
+        return false;
+    }
+}
+
 class HeySkydive:ApplicationContext {
     const string App="Hey Skydive";
     static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
@@ -152,7 +191,7 @@ class HeySkydive:ApplicationContext {
     int lastState;
     bool hadCapture;
     readonly Queue<string> history=new Queue<string>();
-    static readonly string[] labels={"未知","正在聆听","静音","正在连接","语音待机","浮窗收起","未显示麦克风","浮球 Listening"};
+    static readonly string[] labels={"未知","麦克风已开","静音","正在连接","语音待机","浮窗收起","未显示麦克风","浮球 Listening"};
     volatile int deviceGeneration;
     string lastDevice,lastVolume,lastCapture;
     // Read Windows audio controls only. Never set volume or mute, and never read PCM here.
@@ -215,6 +254,7 @@ class HeySkydive:ApplicationContext {
         catch(IOException){}catch(UnauthorizedAccessException){}
         }
     }
+    ListeningTime pending;
     void Observe(){
         int n=view.ReadInt32(0);
         if(n!=lastState && n>0 && n<labels.Length){
@@ -226,6 +266,7 @@ class HeySkydive:ApplicationContext {
     bool ListeningElsewhere(){
         if(!Session.Active){
             if(hadCapture){Observe();Record("Windows · 应用释放麦克风");hadCapture=false;}
+            TrackListening(false);
             blocked=false;lastState=0;
             if(observer!=null)stopWatch.Set();
             return false;
@@ -242,7 +283,7 @@ class HeySkydive:ApplicationContext {
             try{observer=Process.Start(cfg);}
             catch(System.ComponentModel.Win32Exception){blocked=true;}
         }
-        Observe();return !muted.WaitOne(0);
+        Observe();TrackListening(true);return !muted.WaitOne(0);
     }
     bool Listen(Detector detector,int configured){
         int lastFrame=0;frames=0;failed=0;
@@ -282,15 +323,43 @@ class HeySkydive:ApplicationContext {
             }finally{lock(sync){running=false;}mic.StopRecording();}
         }
     }
-    void Report(int result,long elapsed,string detail){
+    void TrackListening(bool active){
+        var item=pending;
+        if(item==null)return;
+        long ms=item.Timer.ElapsedMilliseconds;
+        if(item.Update(lastState,active,ms)){
+            Publish(item);
+            if(!item.Done && item.Slow && !exiting){
+                ui.BeginInvoke((Action)delegate{
+                    if(!exiting && !item.Done)tray.ShowBalloonTip(3500,App,
+                        "麦克风已开，浮球尚未显示 Listening。"+(item.Route==Session.DirectOpened?"建议下次选“先收起再打开”。":"请查看 Skydive 状态。"),ToolTipIcon.Info);
+                });
+            }
+        }
+        if(item.Done)pending=null;
+    }
+    void Publish(ListeningTime item){
+        string line=item.Started+"  "+item.Title+" · "+item.Text;
+        string detail="开麦 "+(item.OpenMs/1000.0).ToString("0.00")+" 秒"+item.Detail;
+        string timing=item.Text;
+        Record(item.Title+" · "+timing);
+        try{File.WriteAllText(Path.Combine(Root,"last-wake.txt"),line+"\r\n"+detail,new System.Text.UTF8Encoding(false));}
+        catch(IOException){}catch(UnauthorizedAccessException){}
+        if(exiting)return;
+        ui.BeginInvoke((Action)delegate{
+            lastWake.Text="最近唤醒 · "+line;
+            lastWake.ToolTipText=detail;
+            visibleMode.ShowTime(item.Route,timing,detail);
+        });
+    }
+    void Report(int result,long elapsed,string detail,Stopwatch timer,long openMs,bool pill){
         string summary;
         switch(result){
-            case 0: summary="已开麦"; break;
+            case 0: summary="麦克风入口"; break;
             case Session.DirectOpened: summary="直接开麦";break;
             case Session.Reopened: summary="先收起再打开";break;
-            case 12: summary="任务栏入口已开麦";break;
-            case 13: summary="Connecting → Listening";break;
-            case 14: summary="浮球 Listening";break;
+            case 12: summary="任务栏入口";break;
+            case 13: case 14: summary="任务栏入口";break;
             case 11: summary="已恢复原会话麦克风";break;
             case 2: summary="已有会话或系统暂不可用";break;
             case 3: summary="未找到可用的麦克风按钮";break;
@@ -301,12 +370,19 @@ class HeySkydive:ApplicationContext {
             default:summary="唤醒组件异常";break;
         }
         Record("唤醒组件退出 · "+summary+" · "+elapsed+" ms");
+        pending=null;
+        if(Session.Success(result)){
+            var item=new ListeningTime(result,summary,detail,timer,openMs,pill);
+            if(!item.Done)pending=item;
+            Publish(item);
+            Set(pill?"Skydive · Listening":"已开麦，等待 Listening",wait);
+            return;
+        }
         string line=DateTime.Now.ToString("HH:mm:ss")+"  "+summary+"  "+(elapsed/1000.0).ToString("0.00")+" 秒";
         try{File.WriteAllText(Path.Combine(Root,"last-wake.txt"),line+detail,new System.Text.UTF8Encoding(false));}catch(IOException){}catch(UnauthorizedAccessException){}
         if(exiting)return;
-        ui.BeginInvoke((Action)delegate{lastWake.Text="最近唤醒 · "+line;lastWake.ToolTipText=detail.Trim();visibleMode.ShowTime(result,elapsed,detail);});
-        if(Session.Success(result))Set("Skydive 已开麦",wait);
-        else Set(summary,error,true);
+        ui.BeginInvoke((Action)delegate{lastWake.Text="最近唤醒 · "+line;lastWake.ToolTipText=detail.Trim();});
+        Set(summary,error,true);
     }
     void Loop(){
         Detector detector=null;int configured=-1;
@@ -316,7 +392,8 @@ class HeySkydive:ApplicationContext {
                     if(!Enabled||ListeningElsewhere()){
                         Interlocked.Exchange(ref request,null);
                         if(!Enabled){stopWatch.Set();Set(paused?"已暂停":"系统暂停中",off);}
-                        else Set(lastState==7?"Skydive · Listening":lastState==3?"Skydive · Connecting":lastState==5?"浮窗收起，应用仍在用麦":lastState==1?"Skydive 正在聆听":"语音使用中，已暂停检测",wait);
+                        else if(pending!=null)Set(pending.Slow?"已开麦，仍未显示 Listening":"已开麦，等待 Listening",wait);
+                        else Set(lastState==7?"Skydive · Listening":lastState==3?"Skydive · Connecting":lastState==5?"浮窗收起，应用仍在用麦":lastState==1?"Skydive 麦克风已开":"语音使用中，已暂停检测",wait);
                         signal.WaitOne(155);continue;
                     }
                     if(configured!=level||detector==null){
@@ -328,17 +405,23 @@ class HeySkydive:ApplicationContext {
                     if(from==null||!Enabled||ListeningElsewhere())continue;
                     Record(from.Manual?"托盘手动唤醒":"唤醒词命中");
                     Set("正在打开 Skydive 麦克风…",wait);
+                    // Ignore a previous session's final observer sample while the new request starts.
+                    lastState=0;view.Write(0,0);
                     int result=Launch(from.Direct);
                     long elapsed=from.Timer.ElapsedMilliseconds;
+                    long openMs=elapsed;
+                    bool pill=false;
                     string detail="";
                     if((result&0xF0000000)==0x10000000){
                         int connect=((result>>8)&4095)*10;
                         int finish=((result>>20)&255)*10;
                         long before=Math.Max(0,elapsed-connect-finish);
-                        detail=String.Format("\r\n请求前约 {0:F2} 秒，开麦请求至检测到监听约 {1:F2} 秒，复核约 {2:F2} 秒",before/1000.0,connect/1000.0,finish/1000.0);
-                        result&=255;
+                        detail=String.Format("\r\n请求前约 {0:F2} 秒，开麦请求至检测到采集约 {1:F2} 秒，复核约 {2:F2} 秒",before/1000.0,connect/1000.0,finish/1000.0);
+                        openMs=Math.Max(0,elapsed-finish);
+                        pill=(result&Session.PillConfirmed)!=0;
+                        result&=63;
                     }
-                    Report(result,elapsed,detail);
+                    Report(result,elapsed,detail,from.Timer,openMs,pill);
                     signal.WaitOne(Session.Success(result)?180:1700);
                 }catch(Exception ex){
                     Set(detector==null?"模型加载失败":"麦克风不可用，正在重试",error,true);

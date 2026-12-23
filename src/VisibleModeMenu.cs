@@ -6,7 +6,7 @@ using System.Windows.Forms;
 // The selection affects only a visible idle composer. Timing is based on the
 // actual activation route returned by Wake.exe, never just on the preference.
 sealed class VisibleModeMenu : ToolStripMenuItem {
-    const string Reopen="先收起再打开", Direct="直接开麦";
+    const string Reopen="先收起再打开", Direct="直接开麦（实验）";
     readonly ToolStripMenuItem reopen=new ToolStripMenuItem(Reopen);
     readonly ToolStripMenuItem direct=new ToolStripMenuItem(Direct);
     readonly string file;
@@ -36,11 +36,11 @@ sealed class VisibleModeMenu : ToolStripMenuItem {
         catch(IOException){warn("设置本次生效，未能保存到磁盘");}
         catch(UnauthorizedAccessException){warn("设置本次生效，目录不可写");}
     }
-    public void ShowTime(int result,long ms,string detail){
+    public void ShowTime(int result,string timing,string detail){
         if(result!=Session.DirectOpened && result!=Session.Reopened)return;
         bool wasDirect=result==Session.DirectOpened;
         var item=wasDirect?direct:reopen;
-        item.Text=(wasDirect?Direct:Reopen)+"    上次 "+(ms/1000.0).ToString("0.00")+" 秒";
+        item.Text=(wasDirect?Direct:Reopen)+"    "+timing;
         item.ToolTipText=detail.Trim();
     }
 }
