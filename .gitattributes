@@ -1,0 +1,12 @@
+* text=auto
+.gitattributes text eol=lf
+.gitignore text eol=lf
+*.cs text eol=lf
+*.ps1 text eol=lf
+*.md text eol=lf
+*.dll binary
+*.exe binary
+*.onnx binary
+# Preserve the supplied license and model data files byte for byte.
+/model/*.txt -text whitespace=cr-at-eol,-blank-at-eof
+/licenses/*.txt -text whitespace=cr-at-eol,-blank-at-eof

@@ -1,0 +1,7 @@
+HH EY1 S K AY1 D AY0 V @hey1
+HH EY1 S K AY1 D AY1 V @hey2
+h ēi S K AY1 D AY0 V @hei1
+h ēi S K AY1 D AY1 V @hei2
+HH EY1 S K AY1 D R AY1 V @ignore
+h ēi S K AY1 D R AY1 V @ignore
+

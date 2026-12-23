@@ -1,0 +1,14 @@
+# Per-session microphone status and wake history
+/status.txt
+/last-wake.txt
+/voice-events.txt
+
+# Local builds and diagnostics
+/Check.exe
+*.pdb
+*.log
+*.tmp
+*.wav
+.vs/
+bin/
+obj/
